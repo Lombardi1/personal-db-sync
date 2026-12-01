@@ -7,7 +7,8 @@ import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import { Toaster } from '@/components/ui/sonner';
 import { useNavigate } from 'react-router-dom';
-import { Home, Settings, Printer, Plus, History, Package, Layers } from 'lucide-react';
+import { Home, Settings, Printer, Plus, History, Package, Layers, ChevronRight, ChevronDown } from 'lucide-react';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { useAuth } from '@/hooks/useAuth';
 
 // ── GS1 ───────────────────────────────────────────────────────────────────────
@@ -360,7 +361,10 @@ function EtLaDoria({ d, a4 }: { d:LaDoriaData; a4?:boolean }) {
 
 // ── Tipi ──────────────────────────────────────────────────────────────────────
 interface Cfg { id:string;prefisso_gs1:string;digit_estensione:string;contatore:number; }
-interface Rec { id:string;sscc:string;numero_bancale:number;cliente?:string;lotto?:string;descrizione?:string;created_at:string; }
+interface Rec { id:string;sscc:string;numero_bancale:number;cliente?:string|null;lotto?:string|null;descrizione?:string|null;quantita?:number|null;tipo?:string|null;etichetta?:LaDoriaData|null;created_at:string; }
+
+const giornoDi = (iso:string) => new Date(iso).toLocaleDateString('it-IT', { day:'2-digit', month:'2-digit', year:'numeric' });
+const dmyDa = (iso:string) => giornoDi(iso);
 
 // ── Pagina ────────────────────────────────────────────────────────────────────
 const SSCCLabels = () => {
@@ -378,6 +382,8 @@ const SSCCLabels = () => {
   // Struttura: { num, sscc, pallet: ReactNode, scatoloni: ReactNode[] }[]
   const [bancaleGroups, setBancaleGroups] = useState<{num:number;sscc:string;pallet:React.ReactNode;scatoloni:React.ReactNode[]}[]>([]);
   const [numBancali, setNumBancali] = useState(1);
+  const [giorniAperti, setGiorniAperti] = useState<Record<string,boolean>>({});
+  const [ristampa, setRistampa] = useState<{ rec:Rec; form:{ sender:string; clienteTxt:string; paese:string; produzione:string; lotto:string; quantita:string; materiale:string; descrizione:string } }|null>(null);
   const [printLaDoria, setPrintLaDoria] = useState(false);
   const [ld, setLd] = useState({
     sender:'Arti Grafiche Lombardi S.r.l.', cliente:'Pasta Lensi Srl\nVia Don Luigi Sturzo 21/23\nVerolanuova (BS)\n25028 Italy', paese:'Italy',
@@ -414,12 +420,22 @@ const SSCCLabels = () => {
   useEffect(()=>{ loadData(); },[]);
   const loadData = async () => {
     setLoading(true);
-    const [a,b] = await Promise.all([
-      supabase.from('sscc_config').select('*').limit(1).single(),
-      supabase.from('sscc_generati').select('id,sscc,numero_bancale,cliente,lotto,descrizione,created_at').order('created_at',{ascending:false}).limit(50),
-    ]);
+    const a = await supabase.from('sscc_config').select('*').limit(1).single();
     if (a.data) setCfg(a.data);
-    if (b.data) setStorico(b.data);
+    // Storico completo (a blocchi da 1000 per superare il limite di PostgREST)
+    const tutti: Rec[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase.from('sscc_generati')
+        .select('id,sscc,numero_bancale,cliente,lotto,descrizione,quantita,tipo,etichetta,created_at')
+        .order('created_at',{ascending:false}).order('numero_bancale',{ascending:false})
+        .range(from, from + 999);
+      if (error || !data) break;
+      tutti.push(...(data as Rec[]));
+      if (data.length < 1000) break;
+    }
+    setStorico(tutti);
+    // Alla prima apertura mostra aperta la giornata più recente
+    setGiorniAperti(prev => (Object.keys(prev).length || !tutti.length) ? prev : { [giornoDi(tutti[0].created_at)]: true });
     setLoading(false);
   };
   const salvaCfg = async () => {
@@ -438,6 +454,73 @@ const SSCCLabels = () => {
     const scat = groups.flatMap(g => g.scatoloni);
     if (scat.length) await stampaNodi(scat, false);
   };
+
+  // ── Ristampa bancale dallo storico ──
+  const nodoPalletSemplice = (r:Rec) => (
+    <EtPallet key={`r${r.id}`} d={{ sscc:r.sscc, num:r.numero_bancale, cliente:r.cliente||'', fornitore:'', codice:'', descrizione:r.descrizione||'', ordineNr:'', data:dmyDa(r.created_at), lotto:r.lotto||'', pezziTot:r.quantita||0, numScat:0, pzScat:0 }} />
+  );
+  const ristampaBancale = (r:Rec) => {
+    if (r.etichetta) { toast.success(`Ristampa bancale #${r.numero_bancale}`); stampaNodi([<EtLaDoria key={`r${r.id}`} a4 d={r.etichetta} />], true); return; }
+    if (r.tipo==='sscc' || (!r.cliente && !r.descrizione && !r.quantita)) { toast.success(`Ristampa bancale #${r.numero_bancale}`); stampaNodi([nodoPalletSemplice(r)], false); return; }
+    // Bancale generato prima del salvataggio dei dati completi: chiedo di confermare i campi mancanti
+    setRistampa({ rec:r, form:{ sender:'Arti Grafiche Lombardi S.r.l.', clienteTxt:r.cliente||'', paese:'Italy', produzione:dmyDa(r.created_at), lotto:r.lotto||'', quantita:r.quantita?String(r.quantita):'', materiale:'', descrizione:r.descrizione||'' } });
+  };
+  const confermaRistampa = async () => {
+    if (!ristampa) return;
+    const { rec, form } = ristampa;
+    if (!parseDMY(form.produzione) || !form.materiale.trim() || !(parseInt(form.quantita)>0)) { toast.error('Servono data produzione (gg/mm/aaaa), quantità e codice cliente'); return; }
+    const etichetta: LaDoriaData = { sender:form.sender, cliente:form.clienteTxt.split('\n').filter(Boolean), sscc:rec.sscc, num:rec.numero_bancale, paese:form.paese, lotto:form.lotto, produzione:form.produzione, quantita:form.quantita, materiale:form.materiale.trim().toUpperCase(), descrizione:form.descrizione };
+    // Salvo i dati: le prossime ristampe di questo bancale saranno dirette
+    await supabase.from('sscc_generati').update({ tipo:'ladoria', etichetta }).eq('id', rec.id);
+    setRistampa(null);
+    loadData();
+    toast.success(`Ristampa bancale #${rec.numero_bancale}`);
+    stampaNodi([<EtLaDoria key={`r${rec.id}`} a4 d={etichetta} />], true);
+  };
+
+  // Storico raggruppato per giornata
+  const giorni = (() => {
+    const m = new Map<string, Rec[]>();
+    for (const r of storico) { const k = giornoDi(r.created_at); if (!m.has(k)) m.set(k, []); m.get(k)!.push(r); }
+    return Array.from(m.entries()).map(([giorno, righe]) => ({ giorno, righe: [...righe].sort((a,b)=>a.numero_bancale-b.numero_bancale) }));
+  })();
+  const storicoCard = (
+    <div className="bg-white rounded-xl border shadow-sm p-4">
+      <h3 className="font-semibold mb-3 flex items-center gap-2 text-sm"><History className="h-4 w-4"/>Storico bancali <span className="font-normal text-muted-foreground">({storico.length} in {giorni.length} giornate)</span></h3>
+      {giorni.length===0 && <div className="text-center py-4 text-gray-400 text-xs">Nessun bancale</div>}
+      <div className="space-y-2">
+        {giorni.map(({ giorno, righe }) => {
+          const aperto = !!giorniAperti[giorno];
+          const nums = righe.map(r=>r.numero_bancale);
+          return (
+            <div key={giorno} className="border rounded-lg overflow-hidden">
+              <button type="button" onClick={()=>setGiorniAperti(p=>({ ...p, [giorno]:!aperto }))}
+                className="w-full flex items-center gap-2 px-3 py-2 bg-gray-50 hover:bg-gray-100 text-left text-sm">
+                {aperto ? <ChevronDown className="h-4 w-4"/> : <ChevronRight className="h-4 w-4"/>}
+                <span className="font-semibold">{giorno}</span>
+                <span className="text-xs text-muted-foreground">{righe.length} bancal{righe.length===1?'e':'i'} · #{Math.min(...nums)}{righe.length>1?`–#${Math.max(...nums)}`:''}</span>
+              </button>
+              {aperto && (
+                <table className="w-full text-xs">
+                  <thead><tr className="bg-white border-b"><th className="px-2 py-1.5 text-left">#</th><th className="px-2 py-1.5 text-left">SSCC</th><th className="px-2 py-1.5 text-left">Cliente</th><th className="px-2 py-1.5 text-left">Lotto</th><th className="px-2 py-1.5 text-right">Pezzi</th><th className="px-2 py-1.5"></th></tr></thead>
+                  <tbody>{righe.map(s=>(
+                    <tr key={s.id} className="border-b last:border-b-0 hover:bg-gray-50">
+                      <td className="px-2 py-1 font-bold text-blue-600">#{s.numero_bancale}</td>
+                      <td className="px-2 py-1 font-mono text-[10px]">{s.sscc}</td>
+                      <td className="px-2 py-1">{s.cliente||'—'}</td>
+                      <td className="px-2 py-1 font-mono">{s.lotto||'—'}</td>
+                      <td className="px-2 py-1 text-right">{s.quantita!=null ? s.quantita.toLocaleString('it-IT') : '—'}</td>
+                      <td className="px-2 py-1 text-right"><Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={()=>ristampaBancale(s)}><Printer className="h-3 w-3 mr-1"/>Ristampa</Button></td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 
   // Genera lavoro completo
   const generaLavoro = async () => {
@@ -462,7 +545,8 @@ const SSCCLabels = () => {
       const sscc = generaSSCC(cfg.digit_estensione, cfg.prefisso_gs1, contatore);
       // Etichetta pallet
       labels.push(<EtLaDoria key={`p${banc.n}`} a4 d={{ sender:lav.fornitore, cliente:[lav.cliente, lav.destinazione].filter(Boolean), sscc, num:contatore, paese:lav.paese, lotto:lav.lotto, produzione:lav.produzione, quantita:String(banc.pezziTotBancale), materiale:lav.codice.trim().toUpperCase(), descrizione:lav.descrizione }} />);
-      records.push({ sscc, numero_bancale:contatore, cliente:lav.cliente||null, lotto:lav.lotto||null, quantita:banc.pezziTotBancale, descrizione:lav.descrizione||null });
+      records.push({ sscc, numero_bancale:contatore, cliente:lav.cliente||null, lotto:lav.lotto||null, quantita:banc.pezziTotBancale, descrizione:lav.descrizione||null,
+        tipo:'ladoria', etichetta:{ sender:lav.fornitore, cliente:[lav.cliente, lav.destinazione].filter(Boolean), sscc, num:contatore, paese:lav.paese, lotto:lav.lotto, produzione:lav.produzione, quantita:String(banc.pezziTotBancale), materiale:lav.codice.trim().toUpperCase(), descrizione:lav.descrizione } });
 
       // Etichette scatoloni di questo bancale
       const startGlobal = (banc.n-1)*sb;
@@ -508,7 +592,8 @@ const SSCCLabels = () => {
       const num = cfg.contatore + i;
       const sscc = generaSSCC(cfg.digit_estensione, cfg.prefisso_gs1, num);
       labels.push(<EtLaDoria key={`ld${num}`} a4 d={{ ...ld, cliente: ld.cliente.split('\n'), sscc, num }} />);
-      records.push({ sscc, numero_bancale:num, cliente:ld.cliente.split('\n')[0]||null, lotto:ld.lotto||null, quantita:parseInt(ld.quantita)||null, descrizione:ld.descrizione||null });
+      records.push({ sscc, numero_bancale:num, cliente:ld.cliente.split('\n')[0]||null, lotto:ld.lotto||null, quantita:parseInt(ld.quantita)||null, descrizione:ld.descrizione||null,
+        tipo:'ladoria', etichetta:{ sender:ld.sender, cliente:ld.cliente.split('\n'), sscc, num, paese:ld.paese, lotto:ld.lotto, produzione:ld.produzione, quantita:ld.quantita, materiale:ld.materiale, descrizione:ld.descrizione } });
     }
     await supabase.from('sscc_generati').insert(records);
     await supabase.from('sscc_config').update({ contatore: cfg.contatore + n }).eq('id', cfg.id);
@@ -526,7 +611,7 @@ const SSCCLabels = () => {
       const num = cfg.contatore+i;
       const sscc = generaSSCC(cfg.digit_estensione,cfg.prefisso_gs1,num);
       labels.push(<EtPallet key={i} d={{ sscc,num,cliente:'',descrizione:'',ordineNr:'',data:new Date().toLocaleDateString('it-IT'),lotto:'',pezziTot:0,numScat:0 }} />);
-      records.push({ sscc, numero_bancale:num });
+      records.push({ sscc, numero_bancale:num, tipo:'sscc' });
     }
     await supabase.from('sscc_generati').insert(records);
     await supabase.from('sscc_config').update({ contatore:cfg.contatore+n }).eq('id',cfg.id);
@@ -775,12 +860,7 @@ const SSCCLabels = () => {
                     </div></div>
                   </div>
                 </div>
-                <div className="bg-white rounded-xl border shadow-sm p-4">
-                  <h3 className="font-semibold mb-3 flex items-center gap-2 text-sm"><History className="h-4 w-4"/>Storico bancali</h3>
-                  <table className="w-full text-xs"><thead><tr className="bg-gray-50 border-b"><th className="px-2 py-1.5 text-left">#</th><th className="px-2 py-1.5 text-left">SSCC</th><th className="px-2 py-1.5 text-left">Cliente</th><th className="px-2 py-1.5 text-left">Data</th></tr></thead>
-                    <tbody>{storico.length===0&&<tr><td colSpan={4} className="text-center py-4 text-gray-400">Nessun bancale</td></tr>}{storico.map(s=>(<tr key={s.id} className="border-b hover:bg-gray-50"><td className="px-2 py-1 font-bold text-blue-600">#{s.numero_bancale}</td><td className="px-2 py-1 font-mono text-[10px]">{s.sscc}</td><td className="px-2 py-1">{s.cliente||'—'}</td><td className="px-2 py-1">{new Date(s.created_at).toLocaleDateString('it-IT')}</td></tr>))}</tbody>
-                  </table>
-                </div>
+                {storicoCard}
               </div>
             </div>
           )}
@@ -819,6 +899,7 @@ const SSCCLabels = () => {
               </div>
             </div>
           )}
+          {tab==='ladoria' && <div className="mt-6">{storicoCard}</div>}
 
           {/* ── Solo Bancali ── */}
           {tab==='sscc' && (
@@ -853,8 +934,35 @@ const SSCCLabels = () => {
               </div>
             </div>
           )}
+          {tab==='sscc' && <div className="mt-6 max-w-3xl">{storicoCard}</div>}
         </div>
       </div>
+
+      {/* Ristampa: conferma dati per bancali vecchi */}
+      <Dialog open={!!ristampa} onOpenChange={o=>{ if(!o) setRistampa(null); }}>
+        <DialogContent className="max-w-lg print:hidden">
+          <DialogHeader><DialogTitle>Ristampa bancale #{ristampa?.rec.numero_bancale}</DialogTitle></DialogHeader>
+          {ristampa && (
+            <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">Questo bancale è stato creato prima del salvataggio completo dei dati. L'SSCC resta <span className="font-mono font-bold">{ristampa.rec.sscc}</span>; controlla o completa gli altri campi. Verranno salvati per le prossime ristampe.</p>
+              <div className="grid grid-cols-2 gap-3">
+                <div><Label className="text-xs">Sender</Label><Input value={ristampa.form.sender} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,sender:e.target.value}}))} className="mt-1"/></div>
+                <div><Label className="text-xs">Country</Label><Input value={ristampa.form.paese} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,paese:e.target.value}}))} className="mt-1"/></div>
+                <div className="col-span-2"><Label className="text-xs">Customer (una riga per riga)</Label><textarea value={ristampa.form.clienteTxt} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,clienteTxt:e.target.value}}))} rows={3} className="mt-1 w-full border rounded-md px-3 py-2 text-sm"/></div>
+                <div><Label className="text-xs">Data produzione * gg/mm/aaaa</Label><Input value={ristampa.form.produzione} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,produzione:e.target.value}}))} className="mt-1 font-mono"/></div>
+                <div><Label className="text-xs">Lotto</Label><Input value={ristampa.form.lotto} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,lotto:e.target.value.toUpperCase()}}))} className="mt-1 font-mono"/></div>
+                <div><Label className="text-xs">Quantità (pezzi) *</Label><Input type="number" value={ristampa.form.quantita} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,quantita:e.target.value}}))} className="mt-1 font-mono"/></div>
+                <div><Label className="text-xs">Codice cliente (91) *</Label><Input value={ristampa.form.materiale} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,materiale:e.target.value.toUpperCase()}}))} className="mt-1 font-mono"/></div>
+                <div className="col-span-2"><Label className="text-xs">Descrizione</Label><Input value={ristampa.form.descrizione} onChange={e=>setRistampa(p=>p&&({...p,form:{...p.form,descrizione:e.target.value}}))} className="mt-1"/></div>
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={()=>setRistampa(null)}>Annulla</Button>
+            <Button onClick={confermaRistampa}><Printer className="h-4 w-4 mr-2"/>Stampa</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Stampa */}
       {printLaDoria && <style>{`@page { size: A4 portrait; margin: 0; } @media print { html, body, #root { height:auto !important; min-height:0 !important; margin:0 !important; } .min-h-screen { min-height:0 !important; } [data-sonner-toaster], [data-sonner-toast], section[aria-label] { display:none !important; } .ld-page:last-child { page-break-after:auto !important; break-after:auto !important; } }`}</style>}
